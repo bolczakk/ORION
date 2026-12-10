@@ -43,6 +43,8 @@
 #include "ultrasonic_sensor.h"
 #include <string.h>
 #include "drive_control.h"
+#include "queue.h"
+#include "adc.h"
 
 /* USER CODE END Includes */
 
@@ -59,8 +61,21 @@
 /* Private macro -------------------------------------------------------------*/
 /* USER CODE BEGIN PM */
 
-#define WHEEL_DIAMETER_M 0.1f // 90mm
-#define TRACK_WIDTH_M    0.274f
+#define MQ5_SAMPLE_MS            200U
+#define MQ5_ADC_TIMEOUT_MS       10U
+/* Przykładowe progi w promilach zakresu ADC. Dobierz je po wygrzaniu czujnika. */
+#define MQ5_ALARM_ON_PERMILLE    500
+#define MQ5_ALARM_OFF_PERMILLE   450
+#define MQ5_CONFIRM_SAMPLES      3U
+#define MQ5_BUZZER_ACTIVE_LEVEL  GPIO_PIN_SET  /* GPIO_PIN_RESET dla aktywnego stanu niskiego. */
+
+#if MQ5_ALARM_OFF_PERMILLE < 0 || MQ5_ALARM_ON_PERMILLE > 1000 \
+		|| MQ5_ALARM_OFF_PERMILLE >= MQ5_ALARM_ON_PERMILLE
+#error "Progi MQ-5 musza spelniac 0 <= OFF < ON <= 1000"
+#endif
+
+#define WHEEL_DIAMETER_M 0.1f // 100mm
+#define TRACK_WIDTH_M    0.28f
 #define TICKS_PER_REV 3840.0f
 
 /* USER CODE END PM */
@@ -70,22 +85,12 @@
 const float32_t iirCoeffs32[5] = { 0.020083f, 0.040167f, 0.020083f, 1.561018f,
 		-0.641351f };
 
-//volatile float motor_left_rpm_g = 0.0f;
-//volatile float motor_right_rpm_g = 0.0f;
-
-//volatile float motor_left_raw_rpm_g = 0.0f;
-//volatile float motor_right_raw_rpm_g = 0.0f;
-//volatile float motor_left_setpoint_rpm_g = 0.0f;
-//volatile float motor_right_setpoint_rpm_g = 0.0f;
-//volatile float motor_left_pwm_g = 0.0f;
-//volatile float motor_right_pwm_g = 0.0f;
-//volatile float drive_straight_error_m_g = 0.0f;
-//volatile uint32_t drive_elapsed_ms_g = 0U;
-//volatile uint32_t drive_command_valid_g = 0U;
-
 static osThreadId_t ultrasonicSensorHandle;
 static const osThreadAttr_t ultrasonicSensor_attributes = { .name =
 		"ultrasonicSensor", .stack_size = 1024U, .priority = osPriorityNormal };
+
+static QueueHandle_t gasAlarmQueue;
+static volatile int32_t mq5_signal_permille = -1;
 
 /* USER CODE END Variables */
 /* Definitions for driveControl */
@@ -126,6 +131,9 @@ const osMutexAttr_t imuMutex_attributes = { .name = "imuMutex" };
 
 /* Private function prototypes -----------------------------------------------*/
 /* USER CODE BEGIN FunctionPrototypes */
+
+static bool MQ5_PrepareAdc(ADC_HandleTypeDef *adc);
+static int32_t MQ5_ReadPermille(ADC_HandleTypeDef *adc, uint32_t full_scale);
 
 static void Drive_WriteDuty(uint8_t motor, uint16_t direction_pin,
 		float signed_duty) {
@@ -176,6 +184,8 @@ void MX_FREERTOS_Init(void); /* (MISRA C 2004 rule 8.1) */
  */
 void MX_FREERTOS_Init(void) {
 	/* USER CODE BEGIN Init */
+	SHARED_DATA->m4_error_flags = 0U;
+	__DMB();
 
 	/* USER CODE END Init */
 	/* Create the mutex(es) */
@@ -187,6 +197,11 @@ void MX_FREERTOS_Init(void) {
 
 	/* USER CODE BEGIN RTOS_MUTEX */
 	/* add mutexes, ... */
+	if (i2c2MutexHandle == NULL || imuMutexHandle == NULL) {
+		SHARED_DATA->m4_error_flags = ERR_CM4_INIT_FAIL;
+		Error_Handler();
+		return;
+	}
 	/* USER CODE END RTOS_MUTEX */
 
 	/* USER CODE BEGIN RTOS_SEMAPHORES */
@@ -199,6 +214,12 @@ void MX_FREERTOS_Init(void) {
 
 	/* USER CODE BEGIN RTOS_QUEUES */
 	/* add queues, ... */
+	gasAlarmQueue = xQueueCreate(1U, sizeof(bool));
+	if (gasAlarmQueue == NULL) {
+		SHARED_DATA->m4_error_flags = ERR_CM4_INIT_FAIL;
+		Error_Handler();
+		return;
+	}
 	/* USER CODE END RTOS_QUEUES */
 
 	/* Create the thread(s) */
@@ -232,13 +253,17 @@ void MX_FREERTOS_Init(void) {
 
 	ultrasonicSensorHandle = osThreadNew(StartUltrasonicSensor, NULL,
 			&ultrasonicSensor_attributes);
-	if (ultrasonicSensorHandle == NULL) {
-		Error_Handler();
-	}
 	/* USER CODE END RTOS_THREADS */
 
 	/* USER CODE BEGIN RTOS_EVENTS */
 	/* add events, ... */
+	if (driveControlHandle == NULL || distanceSensorHandle == NULL
+			|| bmeSensorHandle == NULL || ledControllerHandle == NULL
+			|| calcBuzzerHandle == NULL || imuSensorHandle == NULL
+			|| gasSensorHandle == NULL) {
+		SHARED_DATA->m4_error_flags = ERR_CM4_INIT_FAIL;
+		Error_Handler();
+	}
 	/* USER CODE END RTOS_EVENTS */
 
 }
@@ -295,6 +320,7 @@ void StartDriveControl(void *argument) {
 
 		// w przypadku zawieszenia dluzszego niz 100ms zerujemy wszystko
 		if (dt_s > DRIVE_MAX_DT_S) {
+			SHARED_DATA->m4_error_flags = ERR_DRIVE_TIMING;
 			Drive_ForceStop();
 			Drive_ResetStraightSync(&straight_sync);
 			filtered_rpm_left = 0.0f;
@@ -346,19 +372,11 @@ void StartDriveControl(void *argument) {
 		const float right_rpm_setpoint = right_mps * 60.0f
 				/ wheel_circumference;
 
-//		if (!isfinite(left_ref) || !isfinite(right_ref)) {
-//			Drive_ForceStop();
-//			Drive_ResetStraightSync(&straight_sync);
-//			continue;
-//		}
-
 		const float duty_left = getOutputLeft(left_rpm_setpoint,
 				filtered_rpm_left, dt_s);
 		const float duty_right = getOutputRight(right_rpm_setpoint,
 				filtered_rpm_right, dt_s);
 
-//		motor_left_pwm_g = duty_left;
-//		motor_right_pwm_g = duty_right;
 		Drive_WriteDuty(MOTOR_LEFT, M_LEFT_DIR_Pin, duty_left);
 		Drive_WriteDuty(MOTOR_RIGHT, M_RIGHT_DIR_Pin, duty_right);
 	}
@@ -385,11 +403,12 @@ void StartDistanceSensor(void *argument) {
 		osFlagsWaitAny, pdMS_TO_TICKS(DISTANCE_SENSORS_POLL_MS));
 		if ((flags & osFlagsError) != 0U && flags != osFlagsErrorTimeout) {
 			/* A bad flags setup must not create a high-priority busy loop. */
+			SHARED_DATA->m4_error_flags = ERR_DISTANCE_EVENT;
 			(void) osDelay(pdMS_TO_TICKS(DISTANCE_SENSORS_POLL_MS));
+
 		}
 		DistanceSensors_Process();
 
-		//osDelay(20);
 	}
 	/* USER CODE END StartDistanceSensor */
 }
@@ -426,9 +445,6 @@ void StartBmeSensor(void *argument) {
 	heatr_conf.heatr_dur = 150;
 
 	for (;;) {
-		/* Chronimy wszystkie operacje BME wykonujace I2C, takze init/config.
-		 * Callbacki bme68x_i2c_read/write nie powinny ponownie brac tego mutexu.
-		 */
 		if (osMutexAcquire(i2c2MutexHandle, osWaitForever) != osOK) {
 			osDelay(pdMS_TO_TICKS(2000U));
 			continue;
@@ -442,7 +458,7 @@ void StartBmeSensor(void *argument) {
 		(void) osMutexRelease(i2c2MutexHandle);
 
 		if (rslt != BME68X_OK) {
-			SHARED_DATA->current_error = ERR_BME_INIT_FAIL;
+			SHARED_DATA->m4_error_flags = ERR_BME_INIT_FAIL;
 			osDelay(pdMS_TO_TICKS(2000U));
 			continue;
 		}
@@ -479,7 +495,7 @@ void StartBmeSensor(void *argument) {
 			}
 			osDelay(pdMS_TO_TICKS(2000U));
 		}
-		SHARED_DATA->current_error = ERR_BME_INIT_FAIL;
+		SHARED_DATA->m4_error_flags = ERR_BME_INIT_FAIL;
 		osDelay(pdMS_TO_TICKS(2000U));
 	}
 	/* USER CODE END StartBmeSensor */
@@ -496,64 +512,65 @@ void StartLedController(void *argument) {
 	/* USER CODE BEGIN StartLedController */
 	(void) argument;
 
-	// Jasność ustalona bezpośrednio wartościami RGB (0–255).
-	const uint8_t colors[][3] = { { 45, 0, 0 },   // czerwony
-			{ 0, 45, 0 },   // zielony
-			{ 0, 0, 45 },   // niebieski
-			{ 45, 45, 0 },   // żółty
-			{ 0, 45, 45 },   // cyjan
-			{ 45, 0, 45 }    // fioletowy
-	};
-
-	const TickType_t step_ticks = pdMS_TO_TICKS(50U) + 1U;
-	const int total_leds =
-	NUM_LEDS_FRONT_LEFT +
-	NUM_LEDS_FRONT_RIGHT +
-	NUM_LEDS_REAR;
-
-	unsigned int color = 0;
+	const uint32_t hazard_half_ms = 500U;
+	const uint32_t breathe_period_ms = 5000U;
+	const uint32_t breathe_min = 0U;
+	const uint32_t breathe_max = 100U;
 
 	for (;;) {
-		// Wygaś wszystkie diody przed kolejnym cyklem.
-		for (int i = 0; i < NUM_LEDS_FRONT_LEFT; i++) {
-			SetFrontLeftLED(i, 0, 0, 0);
-		}
-		for (int i = 0; i < NUM_LEDS_FRONT_RIGHT; i++) {
-			SetFrontRightLED(i, 0, 0, 0);
-		}
-		for (int i = 0; i < NUM_LEDS_REAR; i++) {
-			SetRearLED(i, 0, 0, 0);
-		}
-
-		// TUTAJ wywołaj swoje funkcje wysyłające dane do pasków.
-		//WS2812_Send();
-
-		vTaskDelay(step_ticks);
-
-		const uint8_t r = colors[color][0];
-		const uint8_t g = colors[color][1];
-		const uint8_t b = colors[color][2];
-
-		for (int i = 0; i < total_leds; i++) {
-			if (i < NUM_LEDS_FRONT_LEFT) {
-				SetFrontLeftLED(i, r, g, b);
-			} else if (i < NUM_LEDS_FRONT_LEFT + NUM_LEDS_FRONT_RIGHT) {
-				SetFrontRightLED(i - NUM_LEDS_FRONT_LEFT, r, g, b);
-			} else {
-				SetRearLED(i - NUM_LEDS_FRONT_LEFT - NUM_LEDS_FRONT_RIGHT, r, g,
-						b);
+		if (!SHARED_DATA->m7_leds_enabled) {
+			WS2812_Clear();
+			WS2812_Send();
+			while (!SHARED_DATA->m7_leds_enabled) {
+				vTaskDelay(pdMS_TO_TICKS(1000));
 			}
 
-			// TUTAJ wywołaj swoje funkcje wysyłające dane do pasków.
-			//WS2812_Send();
-			vTaskDelay(step_ticks);
+		}
+		const uint32_t now_ms = HAL_GetTick();
+		const LedState_t state = DetermineRobotState();
+
+		if (state == LED_STATE_ERROR) {
+
+			WS2812_Set_Brightness(100);
+
+			if ((now_ms / hazard_half_ms) % 2U == 0U) {
+				WS2812_SetAll(COLOR_ORANGE);
+			} else {
+				WS2812_Clear();
+			}
+
+		} else if (state == LED_STATE_ALARM) {
+			WS2812_Set_Brightness(100);
+
+			if ((now_ms / hazard_half_ms) % 2U == 0U) {
+				WS2812_SetAll(COLOR_RED);
+			} else {
+				WS2812_Clear();
+			}
+		} else {
+
+			const uint32_t half_ms = breathe_period_ms / 2U;
+			const uint32_t phase_ms = now_ms % breathe_period_ms;
+
+			const uint32_t ramp_ms =
+					(phase_ms < half_ms) ?
+							phase_ms : breathe_period_ms - phase_ms;
+
+			const uint32_t x = (ramp_ms * 1000U) / half_ms;
+
+			const uint32_t smooth = (x * x * (3000U - 2U * x)) / 1000000U;
+
+			const uint32_t level = breathe_min
+					+ ((breathe_max - breathe_min) * smooth + 500U) / 1000U;
+
+			WS2812_Set_Brightness(level);
+			WS2812_SetAll(COLOR_CYAN);
 		}
 
-		// Krótka pauza, gdy świecą już wszystkie diody.
-		vTaskDelay(pdMS_TO_TICKS(300U) + 1U);
-
-		color = (color + 1U) / 1U % (sizeof(colors) / sizeof(colors[0]));
+		WS2812_Send();
+		vTaskDelay(pdMS_TO_TICKS(10U) + 1U);
 	}
+
 	/* USER CODE END StartLedController */
 }
 
@@ -566,10 +583,23 @@ void StartLedController(void *argument) {
 /* USER CODE END Header_StartCalcBuzzer */
 void StartCalcBuzzer(void *argument) {
 	/* USER CODE BEGIN StartCalcBuzzer */
+	(void) argument;
+//	const GPIO_PinState inactive =
+//			(MQ5_BUZZER_ACTIVE_LEVEL == GPIO_PIN_SET) ?
+//					GPIO_PIN_RESET : GPIO_PIN_SET;
+//	bool alarm_active;
 	/* Infinite loop */
 	for (;;) {
-		//HAL_GPIO_TogglePin(BUZZ_GPIO_Port, BUZZ_Pin);
-		osDelay(pdMS_TO_TICKS(1000));
+//		if (xQueueReceive(gasAlarmQueue, &alarm_active, portMAX_DELAY) == pdPASS) {
+//			//HAL_GPIO_WritePin(BUZZ_GPIO_Port, BUZZ_Pin,
+//			//	alarm_active ? MQ5_BUZZER_ACTIVE_LEVEL : inactive);
+//		}
+		if (SHARED_DATA->m7_alarm_number == 2) {
+			HAL_GPIO_WritePin(BUZZ_GPIO_Port, BUZZ_Pin, GPIO_PIN_SET);
+		} else {
+			HAL_GPIO_WritePin(BUZZ_GPIO_Port, BUZZ_Pin, GPIO_PIN_RESET);
+		}
+		osDelay(999);
 	}
 	/* USER CODE END StartCalcBuzzer */
 }
@@ -592,9 +622,6 @@ void StartImuSensor(void *argument) {
 	ImuPublish(&sample);
 	osDelay(ImuMsToTicks(20U));
 
-	//ImuPublish(&sample);
-
-	//osDelay(pdMS_TO_TICKS(20U));
 	/* Infinite loop */
 	for (;;) {
 		if (!initialized) {
@@ -609,6 +636,7 @@ void StartImuSensor(void *argument) {
 			if (result != HAL_OK) {
 				++sample.error_count;
 				sample.state = IMU_INIT_ERROR;
+				SHARED_DATA->m4_error_flags = ERR_IMU_FAIL;
 				ImuPublish(&sample);
 				osDelay(ImuMsToTicks(IMU_RETRY_MS));
 				continue;
@@ -675,15 +703,63 @@ void StartImuSensor(void *argument) {
 /* USER CODE END Header_StartGasSensor */
 void StartGasSensor(void *argument) {
 	/* USER CODE BEGIN StartGasSensor */
+	(void) argument;
+	ADC_HandleTypeDef *const adc = &hadc1;
+	bool alarm_active = false;
+	uint32_t consecutive = 0U;
+
+	while (!MQ5_PrepareAdc(adc)) {
+		SHARED_DATA->m4_error_flags = ERR_MQ5_ADC_INIT_FAIL;
+		osDelay(pdMS_TO_TICKS(1000U));
+	}
+	const uint32_t full_scale = __HAL_ADC_DIGITAL_SCALE(adc->Init.Resolution);
+
 	/* Infinite loop */
 	for (;;) {
-		osDelay(1);
+		const int32_t level = MQ5_ReadPermille(adc, full_scale);
+		mq5_signal_permille = level;
+		/* Błąd odczytu przerywa serię próbek i zachowuje stan alarmu. */
+		const bool crossed = level >= 0
+				&& (alarm_active ?
+						level <= MQ5_ALARM_OFF_PERMILLE :
+						level >= MQ5_ALARM_ON_PERMILLE);
+
+		if (!crossed) {
+			consecutive = 0U;
+		} else if (++consecutive >= MQ5_CONFIRM_SAMPLES) {
+			alarm_active = !alarm_active;
+			(void) xQueueOverwrite(gasAlarmQueue, &alarm_active);
+			consecutive = 0U;
+		}
+		osDelay(pdMS_TO_TICKS(MQ5_SAMPLE_MS));
 	}
 	/* USER CODE END StartGasSensor */
 }
 
 /* Private application code --------------------------------------------------*/
 /* USER CODE BEGIN Application */
+static bool MQ5_PrepareAdc(ADC_HandleTypeDef *adc) {
+
+	return HAL_ADCEx_Calibration_Start(adc, ADC_CALIB_OFFSET, ADC_SINGLE_ENDED)
+			== HAL_OK;
+}
+
+static int32_t MQ5_ReadPermille(ADC_HandleTypeDef *adc, uint32_t full_scale) {
+	if (HAL_ADC_Start(adc) != HAL_OK) {
+		return -1;
+	}
+	const HAL_StatusTypeDef status = HAL_ADC_PollForConversion(adc,
+	MQ5_ADC_TIMEOUT_MS);
+	uint32_t raw = 0U;
+	if (status == HAL_OK) {
+		raw = HAL_ADC_GetValue(adc);
+	}
+	if (HAL_ADC_Stop(adc) != HAL_OK || status != HAL_OK || raw > full_scale) {
+		return -1;
+	}
+	return (int32_t) ((raw * 1000U) / full_scale);
+}
+
 // wakes up i2c distance sensors task
 void DistanceSensors_NotifyReadyFromISR(void) {
 	if (distanceSensorHandle != NULL) {

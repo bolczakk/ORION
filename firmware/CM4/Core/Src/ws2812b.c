@@ -12,13 +12,6 @@
 
 extern TIM_HandleTypeDef htim8;
 
-#define COLOR_OFF    0,   0,   0
-#define COLOR_ORANGE 255, 100, 0
-#define COLOR_RED    255, 0,   0
-#define COLOR_GREEN  0,   255, 0
-#define COLOR_CYAN   0,   255, 255
-#define COLOR_WHITE  255, 255, 255
-
 #define WS2812_RESET_SLOTS 300U
 
 uint8_t LED_Data_CH1[NUM_LEDS_FRONT_LEFT][3];  // CH1 - Lewy Przód
@@ -29,7 +22,7 @@ uint16_t pwmData1[24U * NUM_LEDS_FRONT_LEFT + 2U * WS2812_RESET_SLOTS];
 uint16_t pwmData2[24U * NUM_LEDS_FRONT_RIGHT + 2U * WS2812_RESET_SLOTS];
 uint16_t pwmData3[24U * NUM_LEDS_REAR + 2U * WS2812_RESET_SLOTS];
 
-int brightness = 45;
+int brightness = 100;
 
 void SetFrontLeftLED(int index, uint8_t Red, uint8_t Green, uint8_t Blue) {
 	if (index < NUM_LEDS_FRONT_LEFT) {
@@ -68,6 +61,17 @@ void WS2812_Set_Brightness(int b) {
 	if (b > 100)
 		b = 100;
 	brightness = b;
+}
+
+void WS2812_SetAll(uint8_t Red, uint8_t Green, uint8_t Blue) {
+	for (int i = 0; i < NUM_LEDS_FRONT_LEFT; i++)
+		SetFrontLeftLED(i, Red, Green, Blue);
+
+	for (int i = 0; i < NUM_LEDS_FRONT_RIGHT; i++)
+		SetFrontRightLED(i, Red, Green, Blue);
+
+	for (int i = 0; i < NUM_LEDS_REAR; i++)
+		SetRearLED(i, Red, Green, Blue);
 }
 
 static void PreparePWMData(uint8_t ledData[][3], uint16_t *pwmBuf, int numLeds) {
@@ -130,27 +134,31 @@ void WS2812_Clear(void) {
 }
 
 LedState_t DetermineRobotState(void) {
-	if (SHARED_DATA->current_error != STATUS_OK) {
+	if (SHARED_DATA->m4_error_flags != STATUS_OK
+			|| SHARED_DATA->m7_error_flags != STATUS_OK) {
 		return LED_STATE_ERROR;
 	}
-
-	float turn_threshold = 0.5f;
-	float move_threshold = 0.1f;
-
-	/* Priorytet 1: Kierunkowskazy (jeśli mocno skręca) */
-	if (SHARED_DATA->m7_angular_speed > turn_threshold) {
-		return LED_STATE_TURN_LEFT;
-	}
-	if (SHARED_DATA->m7_angular_speed < -turn_threshold) {
-		return LED_STATE_TURN_RIGHT;
+	if (SHARED_DATA->m7_alarm_number) {
+		return LED_STATE_ALARM;
 	}
 
-	if (SHARED_DATA->m7_linear_speed < -move_threshold) {
-		return LED_STATE_REVERSE;
-	}
-	if (SHARED_DATA->m7_linear_speed > move_threshold) {
-		return LED_STATE_FORWARD;
-	}
+//	float turn_threshold = 0.5f;
+//	float move_threshold = 0.1f;
+//
+//	/* Priorytet 1: Kierunkowskazy (jeśli mocno skręca) */
+//	if (SHARED_DATA->m7_angular_speed > turn_threshold) {
+//		return LED_STATE_TURN_LEFT;
+//	}
+//	if (SHARED_DATA->m7_angular_speed < -turn_threshold) {
+//		return LED_STATE_TURN_RIGHT;
+//	}
+//
+//	if (SHARED_DATA->m7_linear_speed < -move_threshold) {
+//		return LED_STATE_REVERSE;
+//	}
+//	if (SHARED_DATA->m7_linear_speed > move_threshold) {
+//		return LED_STATE_FORWARD;
+//	}
 
 	return LED_STATE_IDLE;
 }

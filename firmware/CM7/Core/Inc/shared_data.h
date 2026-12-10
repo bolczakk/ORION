@@ -10,7 +10,14 @@ typedef enum {
 	ERR_BME_INIT_FAIL,
 	ERR_VL6180X_INIT_FAIL,
 	ERR_I2C_TIMEOUT,
-	ERR_UROS_DISCONNECTED
+	ERR_UROS_DISCONNECTED,
+	ERR_CM7_INIT_FAIL,
+	ERR_CM4_INIT_FAIL,
+	ERR_DRIVE_TIMING,
+	ERR_IMU_FAIL, //check sample.state for details
+	ERR_DISTANCE_EVENT, //check distanceSensor loop
+	ERR_MQ5_ADC_INIT_FAIL,
+	ERR_LWIP_INIT,
 } SystemError_t;
 
 typedef struct {
@@ -18,16 +25,14 @@ typedef struct {
 	float m7_angular_speed;
 	float m4_motor_left_rpm;
 	float m4_motor_right_rpm;
-	float m4_angle;
-	float m4_pos_x;
-	float m4_pos_y;
 	float m4_distances[3];
 	float m4_temperature;
 	float m4_humidity;
 	float m4_pressure;
 
-	/* Fixed-width representation of SystemError_t in the shared ABI. */
-	uint32_t current_error;
+	uint32_t m4_error_flags;
+	uint32_t m7_error_flags;
+	uint32_t m7_alarm_number;
 
 	/* 0 = not published; odd = writing; nonzero even = complete sample. */
 	uint32_t m7_cmd_seq;
@@ -36,6 +41,8 @@ typedef struct {
 	float m4_imu_gyro[3];
 	float m4_imu_accel[3];
 	uint32_t m4_imu_seq;
+
+	uint32_t m7_leds_enabled;
 } SharedData_t;
 
 #define SHARED_DATA_ADDRESS     UINT32_C(0x38000000)
@@ -44,12 +51,14 @@ typedef struct {
 
 /* Keep the old payload offsets, add only the two counters at the end. */
 _Static_assert(sizeof(float) == 4U, "Shared ABI requires 32-bit float");
-_Static_assert(offsetof(SharedData_t, current_error)
-== 52U, "Shared ABI mismatch");
+_Static_assert(offsetof(SharedData_t, m4_error_flags)
+== 40U, "Shared ABI mismatch");
+_Static_assert(offsetof(SharedData_t, m7_error_flags)
+== 44U, "Shared ABI mismatch");
 _Static_assert(offsetof(SharedData_t, m7_cmd_seq)
-== 56U, "Shared ABI mismatch");
+== 52U, "Shared ABI mismatch");
 _Static_assert(offsetof(SharedData_t, m4_odom_seq)
-== 60U, "Shared ABI mismatch");
+== 56U, "Shared ABI mismatch");
 //_Static_assert(sizeof(SharedData_t) == 64U, "Shared ABI mismatch; do not pack");
 _Static_assert(_Alignof(SharedData_t) >= 4U, "Do not pack shared data");
 _Static_assert(sizeof(SharedData_t) <= SHARED_DATA_REGION_SIZE, "MPU region too small");

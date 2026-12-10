@@ -35,6 +35,8 @@
 #include "ili9341.h"
 #include "ili9341_touch.h"
 #include "float.h"
+#include "app_conf.h"
+#include "shared_ipc.h"
 
 #include <rcl/error_handling.h>
 #include <rcl/rcl.h>
@@ -56,8 +58,7 @@
 #include <math.h>
 #include <geometry_msgs/msg/transform_stamped.h>
 #include <rosidl_runtime_c/string_functions.h>
-#include "app_conf.h"
-#include "shared_ipc.h"
+#include <std_msgs/msg/bool.h>
 
 /* USER CODE END Includes */
 
@@ -101,10 +102,16 @@ volatile uint32_t g_time_sync_error_count = 0;
 static uint32_t last_cmd_tick;
 static bool cmd_valid;
 static geometry_msgs__msg__Twist recv_twist_msg;
+static std_msgs__msg__Bool leds_msg;
+static std_msgs__msg__Int32 alarm_msg;
+static volatile int32_t alarm_number = 0;
+
 static rcl_publisher_t pub_temp, pub_hum, pub_imu, pub_odom;
 static std_msgs__msg__Float32 msg_temp, msg_hum;
 static sensor_msgs__msg__Imu imu_msg;
 static nav_msgs__msg__Odometry odom_msg;
+static rcl_publisher_t pub_error;
+static std_msgs__msg__Int32 msg_error;
 
 static double wheel_x, wheel_y, wheel_yaw;
 
@@ -112,10 +119,14 @@ typedef struct {
 	rclc_support_t support;
 	rcl_node_t node;
 	rcl_subscription_t subscriber;
+	rcl_subscription_t leds_subscriber;
+	rcl_subscription_t alarm_subscriber;
 	rclc_executor_t executor;
 	bool support_ready, node_ready, temp_ready, hum_ready, imu_ready,
-			odom_ready;
+			odom_ready, error_ready;
 	bool subscriber_ready, executor_ready, imu_msg_ready, odom_msg_ready;
+	bool leds_subscriber_ready;
+	bool alarm_subscriber_ready;
 } RosEntities;
 static RosEntities ros;
 
@@ -158,6 +169,8 @@ void* microros_reallocate(void *pointer, size_t size, void *state);
 void* microros_zero_allocate(size_t number_of_elements, size_t size_of_element,
 		void *state);
 
+static const char* GetErrorName(SystemError_t error);
+
 static uint32_t ms_to_ticks(uint32_t ms) {
 	uint64_t ticks = ((uint64_t) ms * osKernelGetTickFreq() + 999U) / 1000U;
 	return ticks > 0U ? (uint32_t) ticks : 1U;
@@ -172,6 +185,25 @@ static void stop_commands(void) {
 	taskENTER_CRITICAL();
 	stop_commands_locked();
 	taskEXIT_CRITICAL();
+}
+
+static void leds_callback(const void *msgin) {
+	const std_msgs__msg__Bool *msg = (const std_msgs__msg__Bool*) msgin;
+
+	SHARED_DATA->m7_leds_enabled = msg->data ? 1U : 0U;
+}
+static void alarm_callback(const void *msgin) {
+	const std_msgs__msg__Int32 *msg = msgin;
+	if (msg->data >= 0 && msg->data <= 2) {
+		alarm_number = msg->data;
+		SHARED_DATA->m7_alarm_number = alarm_number;
+	}
+}
+
+static void TFT_WriteLine(uint16_t y, const char *text, uint16_t color) {
+	char line[28];
+	snprintf(line, sizeof(line), "%-27.27s", text);
+	ILI9341_WriteString(10, y, line, Font_11x18, color, ILI9341_BLACK);
 }
 
 void subscription_callback(const void *msgin) {
@@ -228,6 +260,14 @@ static void destroy_ros_entities(void) {
 		(void) ros_ok(rcl_subscription_fini(&ros.subscriber, &ros.node),
 				"subscription_fini");
 	}
+	if (ros.alarm_subscriber_ready) {
+		(void) ros_ok(rcl_subscription_fini(&ros.alarm_subscriber, &ros.node),
+				"alarm_subscription_fini");
+	}
+	if (ros.leds_subscriber_ready) {
+		(void) ros_ok(rcl_subscription_fini(&ros.leds_subscriber, &ros.node),
+				"leds_subscription_fini");
+	}
 	if (ros.imu_ready)
 		(void) ros_ok(rcl_publisher_fini(&pub_imu, &ros.node), "imu_fini");
 	if (ros.odom_ready)
@@ -237,6 +277,9 @@ static void destroy_ros_entities(void) {
 	}
 	if (ros.temp_ready) {
 		(void) ros_ok(rcl_publisher_fini(&pub_temp, &ros.node), "temp_fini");
+	}
+	if (ros.error_ready) {
+		(void) ros_ok(rcl_publisher_fini(&pub_error, &ros.node), "error_fini");
 	}
 	if (ros.node_ready) {
 		(void) ros_ok(rcl_node_fini(&ros.node), "node_fini");
@@ -279,11 +322,13 @@ static bool create_ros_entities(rcl_allocator_t *allocator) {
 	memset(&ros, 0, sizeof(ros));
 	ros.node = rcl_get_zero_initialized_node();
 	ros.subscriber = rcl_get_zero_initialized_subscription();
+	ros.leds_subscriber = rcl_get_zero_initialized_subscription();
 	ros.executor = rclc_executor_get_zero_initialized_executor();
 	pub_temp = rcl_get_zero_initialized_publisher();
 	pub_hum = rcl_get_zero_initialized_publisher();
 	pub_imu = rcl_get_zero_initialized_publisher();
 	pub_odom = rcl_get_zero_initialized_publisher();
+	pub_error = rcl_get_zero_initialized_publisher();
 
 #define INIT_ENTITY(call, flag, stage) do { \
     if (!ros_ok((call), (stage))) { goto fail; } \
@@ -307,10 +352,20 @@ static bool create_ros_entities(rcl_allocator_t *allocator) {
 			rclc_publisher_init_default(&pub_odom,&ros.node,ROSIDL_GET_MSG_TYPE_SUPPORT(nav_msgs,msg,Odometry),"/wheel/odometry"),
 			odom_ready, "odom_init");
 	INIT_ENTITY(
+			rclc_publisher_init_default( &pub_error, &ros.node, ROSIDL_GET_MSG_TYPE_SUPPORT(std_msgs, msg, Int32), "system_error"),
+			error_ready, "error_init");
+	INIT_ENTITY(
 			rclc_subscription_init_default(&ros.subscriber, &ros.node, ROSIDL_GET_MSG_TYPE_SUPPORT(geometry_msgs, msg, Twist), "cmd_vel"),
 			subscriber_ready, "subscription_init");
 	INIT_ENTITY(
-			rclc_executor_init(&ros.executor, &ros.support.context, 1,
+			rclc_subscription_init_default(&ros.leds_subscriber, &ros.node, ROSIDL_GET_MSG_TYPE_SUPPORT(std_msgs, msg, Bool), "leds"),
+			leds_subscriber_ready, "leds_init");
+	INIT_ENTITY(
+			rclc_subscription_init_default(&ros.alarm_subscriber, &ros.node, ROSIDL_GET_MSG_TYPE_SUPPORT(std_msgs, msg, Int32), "alarm_number"),
+			alarm_subscriber_ready, "alarm_init");
+
+	INIT_ENTITY(
+			rclc_executor_init(&ros.executor, &ros.support.context, 3,
 					allocator), executor_ready, "executor_init");
 #undef INIT_ENTITY
 	if (!ros_ok(
@@ -319,9 +374,21 @@ static bool create_ros_entities(rcl_allocator_t *allocator) {
 			"add_subscription")) {
 		goto fail;
 	}
+	if (!ros_ok(
+			rclc_executor_add_subscription(&ros.executor, &ros.leds_subscriber,
+					&leds_msg, leds_callback, ON_NEW_DATA),
+			"add_leds_subscription")) {
+		goto fail;
+	}
+	if (!ros_ok(
+			rclc_executor_add_subscription(&ros.executor, &ros.alarm_subscriber,
+					&alarm_msg, alarm_callback, ON_NEW_DATA),
+			"add_alarm_subscription")) {
+		goto fail;
+	}
 	if (!configure_publisher(&pub_temp) || !configure_publisher(&pub_hum)
-			|| !configure_publisher(&pub_imu)
-			|| !configure_publisher(&pub_odom)) {
+			|| !configure_publisher(&pub_imu) || !configure_publisher(&pub_odom)
+			|| !configure_publisher(&pub_error)) {
 		goto fail;
 	}
 
@@ -368,6 +435,9 @@ void MX_FREERTOS_Init(void); /* (MISRA C 2004 rule 8.1) */
  */
 void MX_FREERTOS_Init(void) {
 	/* USER CODE BEGIN Init */
+	SHARED_DATA->m7_error_flags = 0U;
+	SHARED_DATA->m7_leds_enabled = 1U;
+	__DMB();
 
 	/* USER CODE END Init */
 
@@ -412,6 +482,12 @@ void MX_FREERTOS_Init(void) {
 
 	/* USER CODE BEGIN RTOS_EVENTS */
 	/* add events, ... */
+	if (LwipUDPHandle == NULL || renderDisplaysHandle == NULL
+			|| microROSHandle == NULL || commandWatchdogHandle == NULL
+			|| network_eventsHandle == NULL) {
+		SHARED_DATA->m7_error_flags = ERR_CM7_INIT_FAIL;
+		Error_Handler();
+	}
 	/* USER CODE END RTOS_EVENTS */
 
 }
@@ -432,6 +508,7 @@ void StartLwipUDP(void *argument) {
 	 * in StartMicroROS is the actual readiness check. */
 	if ((osEventFlagsSet(network_eventsHandle, NETWORK_INITIALIZED)
 			& osFlagsError) != 0U) {
+		SHARED_DATA->m7_error_flags = ERR_LWIP_INIT;
 		Error_Handler();
 	}
 	for (;;) {
@@ -451,8 +528,28 @@ void StartRenderDisplays(void *argument) {
 	/* USER CODE BEGIN StartRenderDisplays */
 	static UBYTE BlackImage[8192];
 	char text_buffer[30];
-	SharedEncoders_t display_encoders = { 0 };
-	SharedImu_t display_imu = { 0 };
+	//SharedEncoders_t display_encoders = { 0 };
+	//SharedImu_t display_imu = { 0 };
+
+	bool first_render = true;
+	bool first_telemetry = true;
+
+	uint32_t last_telemetry_tick = 0U;
+
+	SystemError_t previous_error = STATUS_OK;
+
+	/* Parametry animacji ORION */
+	const char orion[] = "O R I O N";
+
+	const int16_t orion_width = (sizeof(orion) - 1U) * 11;
+
+	const int16_t orion_min_x = 10;
+	const int16_t orion_max_x =
+	ILI9341_WIDTH - orion_width - 10;
+
+	int16_t orion_x = orion_min_x;
+	int16_t previous_orion_x = orion_min_x;
+	int16_t orion_step = 1;
 
 	//oled_sem = osSemaphoreNew(1, 0, NULL);
 
@@ -470,91 +567,165 @@ void StartRenderDisplays(void *argument) {
 	osDelay(150);
 	ILI9341_Init();
 	ILI9341_FillScreen(ILI9341_BLACK);
+	ILI9341_FillRectangle(10, 32, 300, 1, ILI9341_CYAN);
+
+	TFT_WriteLine(70, "BME680", ILI9341_CYAN);
+
+	ILI9341_FillRectangle(10, 138, 300, 1, ILI9341_CYAN);
+
+	TFT_WriteLine(145, "DISTANCE SENSORS", ILI9341_CYAN);
 	osDelay(1000);
 
 	/* Infinite loop */
 	for (;;) {
-		Paint_SelectImage(BlackImage);
-		Paint_Clear(BLACK);
+		const SystemError_t error = SHARED_DATA->m7_error_flags;
 
-		if (SHARED_DATA->current_error != STATUS_OK) {
+		const uint32_t now = osKernelGetTickCount();
 
-			Paint_DrawString_EN(10, 10, "SYSTEM FAULT!", &Font12, WHITE, BLACK);
+		/* =================================
+		 * OLED - DIAGNOSTYKA SYSTEMU
+		 * Aktualizacja tylko przy zmianie
+		 * kodu błędu.
+		 * ================================= */
 
-			switch (SHARED_DATA->current_error) {
-			case ERR_BME_INIT_FAIL:
-				Paint_DrawString_EN(10, 35, "BME680 Error", &Font12, WHITE,
-				BLACK);
-				Paint_DrawString_EN(10, 50, "Check I2C cables", &Font12, WHITE,
-				BLACK);
-				break;
-			case ERR_VL6180X_INIT_FAIL:
-				Paint_DrawString_EN(10, 35, "Laser Sensor Err", &Font12, WHITE,
-				BLACK);
-				break;
-			default:
-				Paint_DrawString_EN(10, 35, "Unknown Error", &Font12, WHITE,
-				BLACK);
-				break;
-			}
+		if (first_render || error != previous_error) {
 
-		} else {
-			(void) Shared_TryReadEncoders(&display_encoders);
-			float temp = SHARED_DATA->m4_temperature;
-			float dist = SHARED_DATA->m4_distances[0];
-			float dist2 = SHARED_DATA->m4_distances[1];
-			float dist3 = SHARED_DATA->m4_distances[2];
+			Paint_SelectImage(BlackImage);
+			Paint_Clear(BLACK);
 
-			int hum = (int) SHARED_DATA->m4_humidity;
-			int pre = (int) (SHARED_DATA->m4_pressure / 100.0f);
+			if (error == STATUS_OK) {
 
-			snprintf(text_buffer, sizeof(text_buffer), "t: %.1f h: %d", temp,
-					hum);
-			Paint_DrawString_EN(10, 20, text_buffer, &Font12, WHITE, BLACK);
+				Paint_DrawString_EN(40, 35, "SYSTEM", &Font16, WHITE, BLACK);
 
-			snprintf(text_buffer, sizeof(text_buffer), "L:%7.1f RPM",
-					display_encoders.left_rpm);
-			Paint_DrawString_EN(10, 40, text_buffer, &Font12, WHITE, BLACK);
+				Paint_DrawString_EN(50, 60, "OK", &Font16, WHITE, BLACK);
 
-			snprintf(text_buffer, sizeof(text_buffer), "R:%7.1f RPM",
-					display_encoders.right_rpm);
-			Paint_DrawString_EN(10, 100, text_buffer, &Font12, WHITE, BLACK);
-
-			snprintf(text_buffer, sizeof(text_buffer), "%.1f cm", dist);
-			Paint_DrawString_EN(10, 60, text_buffer, &Font12, WHITE, BLACK);
-
-//			snprintf(text_buffer, sizeof(text_buffer), "%.1f", dist3);
-//			Paint_DrawString_EN(75, 40, text_buffer, &Font12, WHITE, BLACK);
-
-			if (g_microros_connected) {
-				snprintf(text_buffer, sizeof(text_buffer), "uROS: Connected");
 			} else {
-				snprintf(text_buffer, sizeof(text_buffer), "uROS: Connect...");
+
+				Paint_DrawString_EN(10, 10, "SYSTEM FAULT!", &Font12, WHITE,
+				BLACK);
+
+				snprintf(text_buffer, sizeof(text_buffer), "Code: %lu",
+						(unsigned long) error);
+
+				Paint_DrawString_EN(10, 40, text_buffer, &Font12, WHITE, BLACK);
+
+				Paint_DrawString_EN(10, 65, GetErrorName(error), &Font12, WHITE,
+				BLACK);
 			}
-			Paint_DrawString_EN(10, 80, text_buffer, &Font12, WHITE, BLACK);
 
+			OLED_1in5_Display(BlackImage);
+
+			/* Status systemu na TFT */
+
+			if (error == STATUS_OK) {
+
+				TFT_WriteLine(42, "SYSTEM OK",
+				ILI9341_GREEN);
+
+			} else {
+
+				snprintf(text_buffer, sizeof(text_buffer),
+						"SYSTEM ERROR - Code: %lu", (unsigned long) error);
+
+				TFT_WriteLine(42, text_buffer,
+				ILI9341_RED);
+			}
+
+			previous_error = error;
+			first_render = false;
 		}
-		OLED_1in5_Display(BlackImage);
-		// ODKOMENTOWAC CZY NIE osSemaphoreAcquire(oled_sem, osWaitForever);
 
-		(void) Shared_TryReadImu(&display_imu);
+		//(void) Shared_TryReadImu(&display_imu);
 
-		ILI9341_WriteString(10, 10, "Witaj na STM32!", Font_11x18,
-		ILI9341_GREEN, ILI9341_BLACK);
-		snprintf(text_buffer, sizeof(text_buffer), "Z acc: %6.2f m/s^2",
-				display_imu.accel[2]);
+		if (first_telemetry
+				|| (uint32_t) (now - last_telemetry_tick)
+						>= ms_to_ticks(500U)) {
 
-		ILI9341_WriteString(10, 100, text_buffer, Font_11x18, ILI9341_WHITE,
+			last_telemetry_tick = now;
+			first_telemetry = false;
+
+			const float temperature =
+			SHARED_DATA->m4_temperature;
+
+			const float humidity =
+			SHARED_DATA->m4_humidity;
+
+			/* Temperatura */
+
+			snprintf(text_buffer, sizeof(text_buffer), "Temp:     %6.1f C",
+					temperature);
+
+			TFT_WriteLine(92, text_buffer, ILI9341_WHITE);
+
+			/* Wilgotność */
+
+			snprintf(text_buffer, sizeof(text_buffer), "Humidity: %6.1f %%",
+					humidity);
+
+			TFT_WriteLine(115, text_buffer, ILI9341_WHITE);
+
+			/* Wszystkie trzy czujniki odległości */
+
+			for (unsigned int i = 0; i < 3U; i++) {
+
+				const float distance =
+				SHARED_DATA->m4_distances[i];
+
+				const uint16_t y = 166U + i * 23U;
+
+				if (isfinite(distance) && distance >= 0.0f) {
+
+					snprintf(text_buffer, sizeof(text_buffer), "D%u: %7.1f cm",
+							i + 1U, distance);
+
+				} else {
+
+					snprintf(text_buffer, sizeof(text_buffer), "D%u: --- cm",
+							i + 1U);
+				}
+
+				TFT_WriteLine(y, text_buffer, ILI9341_WHITE);
+			}
+		}
+
+		/* =================================
+		 * TFT - ANIMACJA NAPISU ORION
+		 * ================================= */
+
+		/* Usunięcie poprzedniej pozycji */
+
+		ILI9341_FillRectangle(previous_orion_x, 7, orion_width, 18,
 		ILI9341_BLACK);
 
-		snprintf(text_buffer, sizeof(text_buffer), "Z omega: %7.3f rad/s",
-				display_imu.gyro[2]);
+		/* Wyświetlenie napisu w nowej pozycji */
 
-		ILI9341_WriteString(10, 130, text_buffer, Font_11x18,
-		ILI9341_WHITE, ILI9341_BLACK);
+		ILI9341_WriteString(orion_x, 7, orion, Font_11x18,
+		ILI9341_CYAN,
+		ILI9341_BLACK);
 
-		ILI9341_FillRectangle(10, 40, 100, 50, ILI9341_BLACK);
-		osDelay(100);
+		previous_orion_x = orion_x;
+
+		/* Przesunięcie napisu */
+
+		//orion_x += orion_step;
+		/* Odbicie od prawej krawędzi */
+
+		if (orion_x >= orion_max_x) {
+
+			orion_x = orion_max_x;
+			orion_step = -4;
+
+		}
+
+		/* Odbicie od lewej krawędzi */
+
+		else if (orion_x <= orion_min_x) {
+
+			orion_x = orion_min_x;
+			orion_step = 4;
+		}
+
+		osDelay(pdMS_TO_TICKS(40U));
 	}
 	/* USER CODE END StartRenderDisplays */
 }
@@ -599,23 +770,30 @@ void StartMicroROS(void *argument) {
 
 	for (;;) {
 		if (rmw_uros_ping_agent(APP_AGENT_PING_TIMEOUT_MS, 1) != RMW_RET_OK) {
+			SHARED_DATA->m7_error_flags = ERR_UROS_DISCONNECTED;
 			(void) cubemx_transport_reset();
 			osDelay(ms_to_ticks(APP_AGENT_RETRY_MS));
 			continue;
 		}
 		if (!create_ros_entities(&allocator)) {
+			SHARED_DATA->m7_error_flags = ERR_UROS_DISCONNECTED;
 			osDelay(ms_to_ticks(APP_AGENT_RETRY_MS));
 			continue;
 		}
-		bool time_ready = rmw_uros_sync_session(APP_TIME_SYNC_TIMEOUT_MS)
-				== RMW_RET_OK && rmw_uros_epoch_synchronized();
+		bool time_ready = rmw_uros_sync_session(
+		APP_TIME_SYNC_TIMEOUT_MS) == RMW_RET_OK
+				&& rmw_uros_epoch_synchronized();
 		if (!time_ready) {
 			++g_time_sync_error_count;
 		}
 		stop_commands();
 		g_microros_connected = true;
+		if (SHARED_DATA->m7_error_flags == ERR_UROS_DISCONNECTED) {
+			SHARED_DATA->m7_error_flags = STATUS_OK;
+		}
 		uint32_t temp_tick = osKernelGetTickCount();
 		uint32_t hum_tick = temp_tick;
+		uint32_t error_tick = temp_tick;
 		uint32_t imu_tick = temp_tick, odom_tick = temp_tick;
 		uint32_t ping_tick = temp_tick, sync_tick = temp_tick;
 		uint32_t imu_seq = 0, enc_seq = 0, enc_tick = 0;
@@ -665,6 +843,20 @@ void StartMicroROS(void *argument) {
 			if (!healthy) {
 				break;
 			}
+			if ((uint32_t) (now - error_tick)
+					>= ms_to_ticks(APP_ERROR_PERIOD_MS)) {
+
+				error_tick = now;
+
+				msg_error.data = (int32_t) SHARED_DATA->m7_error_flags;
+
+				healthy = ros_ok(rcl_publish(&pub_error, &msg_error, NULL),
+						"system_error_publish");
+			}
+
+			if (!healthy) {
+				break;
+			}
 			if ((uint32_t) (now - imu_tick) >= ms_to_ticks(APP_IMU_PERIOD_MS)) {
 				imu_tick = now;
 				if (time_ready && rmw_uros_epoch_synchronized()) {
@@ -685,9 +877,8 @@ void StartMicroROS(void *argument) {
 							imu_msg.linear_acceleration.x = im.accel[0];
 							imu_msg.linear_acceleration.y = im.accel[1];
 							imu_msg.linear_acceleration.z = im.accel[2];
-							healthy = ros_ok(
-									rcl_publish(&pub_imu, &imu_msg, NULL),
-									"imu_publish");
+							healthy = ros_ok(rcl_publish(&pub_imu, &imu_msg,
+							NULL), "imu_publish");
 							if (healthy)
 								imu_seq = im.sequence;
 						}
@@ -736,9 +927,8 @@ void StartMicroROS(void *argument) {
 									&odom_msg.pose.pose.orientation.w);
 							odom_msg.twist.twist.linear.x = v;
 							odom_msg.twist.twist.angular.z = w;
-							healthy = ros_ok(
-									rcl_publish(&pub_odom, &odom_msg, NULL),
-									"odom_publish");
+							healthy = ros_ok(rcl_publish(&pub_odom, &odom_msg,
+							NULL), "odom_publish");
 						}
 					}
 				}
@@ -748,8 +938,9 @@ void StartMicroROS(void *argument) {
 			}
 			if ((uint32_t) (now - sync_tick)
 					>= ms_to_ticks(APP_TIME_SYNC_PERIOD_MS)) {
-				time_ready = rmw_uros_sync_session(APP_TIME_SYNC_TIMEOUT_MS)
-						== RMW_RET_OK && rmw_uros_epoch_synchronized();
+				time_ready = rmw_uros_sync_session(
+				APP_TIME_SYNC_TIMEOUT_MS) == RMW_RET_OK
+						&& rmw_uros_epoch_synchronized();
 				if (!time_ready) {
 					++g_time_sync_error_count;
 				}
@@ -796,6 +987,49 @@ void StartCommandWatchdog(void *argument) {
 
 /* Private application code --------------------------------------------------*/
 /* USER CODE BEGIN Application */
+
+static const char* GetErrorName(SystemError_t error) {
+	switch (error) {
+	case STATUS_OK:
+		return "System OK";
+
+	case ERR_BME_INIT_FAIL:
+		return "BME680 init";
+
+	case ERR_VL6180X_INIT_FAIL:
+		return "Laser init";
+
+	case ERR_I2C_TIMEOUT:
+		return "I2C timeout";
+
+	case ERR_UROS_DISCONNECTED:
+		return "uROS offline";
+
+	case ERR_CM7_INIT_FAIL:
+		return "CM7 init";
+
+	case ERR_CM4_INIT_FAIL:
+		return "CM4 init";
+
+	case ERR_MQ5_ADC_INIT_FAIL:
+		return "MQ5 ADC init";
+
+	case ERR_DRIVE_TIMING:
+		return "Drive timing";
+
+	case ERR_DISTANCE_EVENT:
+		return "Distance event";
+
+	case ERR_IMU_FAIL:
+		return "IMU fail";
+
+	case ERR_LWIP_INIT:
+		return "Network event";
+
+	default:
+		return "Unknown error";
+	}
+}
 
 /* USER CODE END Application */
 

@@ -27,14 +27,6 @@ void Motors_Init(void) {
 }
 
 void Motor_SetDuty(uint8_t motor_id, float duty) {
-	if (!isfinite(duty)) {
-		duty = 0.0f;
-	}
-	if (duty > 100.0f)
-		duty = 100.0f;
-	if (duty < 0.0f)
-		duty = 0.0f;
-
 	if (motor_id == MOTOR_LEFT) {
 		PWM_WriteDuty(&motor_left_pwm, duty);
 	} else if (motor_id == MOTOR_RIGHT) {

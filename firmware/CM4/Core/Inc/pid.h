@@ -10,13 +10,6 @@ typedef struct {
 	float kp;
 	float ki;
 
-	float ks_pwm;
-	float kv_pwm_per_rpm;
-	float start_pwm;
-
-	float start_max_s;
-	float start_detect_rpm;
-
 	float zero_setpoint_rpm;
 	float stopped_rpm;
 
@@ -25,7 +18,6 @@ typedef struct {
 
 typedef struct {
 	float integral_pwm;
-	float start_remaining_s;
 	int command_direction;
 } PID_WheelState_t;
 
